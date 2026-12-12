@@ -1,5 +1,74 @@
--- MiniDex++ V2 | Pure Luau | Explicitly provided source/bytecode only
+-- MiniDex++ V3 | Pure Luau
 local Modules = {}
+Modules.Config = (function()
+return {Version='3.0', MaxObjects=30000, MaxScripts=2000, Batch=100, MaxSource=48000, CacheEntries=12}
+
+end)()
+Modules.DeltaApis = (function()
+local API={}
+function API.available()
+    return {decompile=type(decompile)=='function'}
+end
+function API.ownsPlace(player)
+    return player~=nil and game.CreatorType==Enum.CreatorType.User
+        and game.CreatorId==player.UserId
+end
+return API
+
+end)()
+Modules.DeltaApisDecompile = (function()
+local Native={busy=false}
+function Native.read(obj,player)
+    if not Modules.DeltaApis.ownsPlace(player) then
+        return nil,'Native viewer is limited to personally owned places.'
+    end
+    if not Modules.DeltaApis.available().decompile then
+        return nil,'Native decompiler unavailable.'
+    end
+    if Native.busy then return nil,'Decompiler busy.' end
+    Native.busy=true
+    local ok,source=pcall(decompile,obj)
+    Native.busy=false
+    if not ok then return nil,tostring(source) end
+    if type(source)~='string' or source=='' then return nil,'No source returned.' end
+    return source
+end
+return Native
+
+end)()
+Modules.Scanner = (function()
+local Scanner={}
+local C=Modules.Config
+function Scanner.run(gui,progress)
+    local found,stack={}, {game}
+    local visited=0
+    while #stack>0 and visited<C.MaxObjects and #found<C.MaxScripts do
+        if not gui.Parent then return found,true end
+        local obj=table.remove(stack)
+        visited+=1
+        if obj~=gui and obj.ClassName~='CoreGui' then
+            if obj:IsA('LocalScript') or obj:IsA('ModuleScript') then
+                found[#found+1]={name=obj.Name,path=obj:GetFullName(),object=obj}
+            end
+            local ok,children=pcall(function() return obj:GetChildren() end)
+            if ok then
+                for i=#children,1,-1 do
+                    if #stack+visited>=C.MaxObjects then break end
+                    stack[#stack+1]=children[i]
+                end
+            end
+        end
+        if visited%C.Batch==0 then
+            progress(#found,visited)
+            task.wait()
+        end
+    end
+    table.sort(found,function(a,b) return a.path<b.path end)
+    return found,#stack>0 or visited>=C.MaxObjects
+end
+return Scanner
+
+end)()
 Modules.Lexer = (function()
 local Lexer = {}
 function Lexer.scan(s)
@@ -48,6 +117,22 @@ end
 return Lexer
 
 end)()
+Modules.FlowHints = (function()
+local H={}
+function H.infer(rhs)
+    local methods={GetChildren='children',GetDescendants='descendants',GetTextSize='textBounds',GetBoundingBox='bounds',GetPivot='pivot',Clone='clone',GetPlayers='players',GetFullName='fullName',GetAttribute='attributeValue',GetPropertyChangedSignal='changedSignal'}
+    local method=rhs:match(':([%a_][%w_]*)%s*%(')
+    if method and methods[method] then return methods[method] end
+    if rhs:match('^table%.create%s*%(') then return 'buffer' end
+    if rhs:match('^math%.clamp%s*%(') then return 'clampedValue' end
+    if rhs:match('^math%.max%s*%(') then return 'maxValue' end
+    if rhs:match('^math%.min%s*%(') then return 'minValue' end
+    if rhs:match('^Vector2%.new%s*%(') then return 'vector2' end
+    if rhs:match('^Vector3%.new%s*%(') then return 'vector3' end
+end
+return H
+
+end)()
 Modules.Renamer = (function()
 local Lexer=Modules.Lexer
 local Renamer={}
@@ -60,6 +145,7 @@ local function inferred(rhs)
     if rhs:match('^string%.split%s*%(') then return 'lines' end
     if rhs:match('^#%s*[%a_][%w_]*$') then return 'count' end
     if rhs:match('^%{%s*%}$') then return 'items' end
+    n=Modules.FlowHints.infer(rhs); if n then return n end
     n=rhs:match('%.([%a_][%w_]*)$'); if n then return n end
 end
 local reserved={['and']=true,['break']=true,['do']=true,['else']=true,['elseif']=true,['end']=true,['false']=true,['for']=true,['function']=true,['if']=true,['in']=true,['local']=true,['nil']=true,['not']=true,['or']=true,['repeat']=true,['return']=true,['then']=true,['true']=true,['until']=true,['while']=true,['continue']=true,['type']=true,['export']=true}
@@ -225,6 +311,59 @@ end
 return Bytecode
 
 end)()
+Modules.SyntaxGuard = (function()
+local Guard={}
+function Guard.check(source)
+    if type(loadstring)~='function' then return nil,'Compiler unavailable' end
+    -- Compile only: never invoke the returned function.
+    local ok,fn,err=pcall(loadstring,source)
+    if not ok then return false,tostring(fn) end
+    return type(fn)=='function',err
+end
+return Guard
+
+end)()
+Modules.Pipeline = (function()
+local P={}
+local C=Modules.Config
+local cache,order={},{}
+function P.clear() table.clear(cache);table.clear(order) end
+function P.open(record,player)
+    local source=record.source
+    local obj=record.object
+    if obj and not source then
+        if cache[obj] then return cache[obj],'Cached source' end
+        local supplied=obj:GetAttribute('SourceText')
+        if type(supplied)=='string' then source=supplied else
+            local err
+            source,err=Modules.DeltaApisDecompile.read(obj,player)
+            if not source then return nil,err end
+        end
+    end
+    if type(source)~='string' then return nil,'Source unavailable' end
+    if #source>C.MaxSource then return nil,'Source exceeds mobile limit; not truncated.' end
+    if obj then
+        if #order>=C.CacheEntries then cache[table.remove(order,1)]=nil end
+        order[#order+1]=obj;cache[obj]=source
+    end
+    return source,'Source ready'
+end
+function P.rename(source)
+    if #source>C.MaxSource then return source,{changed=0,reason='Mobile limit'} end
+    local ok,result,report=pcall(Modules.Renamer.run,source)
+    if not ok then return source,{changed=0,reason='Original retained: '..tostring(result)} end
+    if result==source then return source,report end
+    local original=Modules.SyntaxGuard.check(source)
+    local valid,err=Modules.SyntaxGuard.check(result)
+    if original==false or valid==false then
+        return source,{changed=0,reason='Syntax check rejected transformation: '..tostring(err or 'invalid original')}
+    end
+    if valid then report.reason='Syntax checked; semantic equivalence not proven' end
+    return result,report
+end
+return P
+
+end)()
 Modules.UI = (function()
 local UI={}
 function UI.start()
@@ -246,7 +385,7 @@ function UI.start()
     local function label(p,txt,size,pos)
         return new('TextLabel',p,{Text=txt,Size=size,Position=pos,BackgroundTransparency=1,TextColor3=C.muted,Font=Enum.Font.Gotham,TextSize=12,TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd})
     end
-    local title=label(main,'MINIDEX++  /  LUAU V2',UDim2.new(1,-100,0,36),UDim2.fromOffset(10,0));title.TextColor3=C.text
+    local title=label(main,'MINIDEX++  /  LUAU V3',UDim2.new(1,-100,0,36),UDim2.fromOffset(10,0));title.TextColor3=C.text
     local restore=button(gui,'DEX',UDim2.fromOffset(58,40),UDim2.fromOffset(12,60),function() end);restore.Visible=false
     restore.Activated:Connect(function() main.Visible=true;restore.Visible=false end)
     button(main,'–',UDim2.fromOffset(36,30),UDim2.new(1,-78,0,3),function() main.Visible=false;restore.Visible=true end)
@@ -254,7 +393,7 @@ function UI.start()
     local tabs=new('Frame',main,{Size=UDim2.new(1,-12,0,34),Position=UDim2.fromOffset(6,38),BackgroundTransparency=1})
     local explorer=new('Frame',main,{Size=UDim2.new(.34,-8,1,-108),Position=UDim2.fromOffset(6,76),BackgroundColor3=C.panel,BorderSizePixel=0});round(explorer)
     local view=new('Frame',main,{Size=UDim2.new(.66,-8,1,-108),Position=UDim2.new(.34,2,0,76),BackgroundColor3=C.panel,BorderSizePixel=0});round(view)
-    local status=label(main,'Ready • source supplied by you only',UDim2.new(1,-14,0,28),UDim2.new(0,7,1,-28))
+    local status=label(main,'Ready • select a script',UDim2.new(1,-14,0,28),UDim2.new(0,7,1,-28))
     local search=new('TextBox',explorer,{Size=UDim2.new(1,-10,0,32),Position=UDim2.fromOffset(5,5),Text='',PlaceholderText='Search files',ClearTextOnFocus=false,TextColor3=C.text,PlaceholderColor3=C.muted,TextSize=13,BackgroundColor3=C.bg,Font=Enum.Font.Gotham,BorderSizePixel=0});round(search)
     local list=new('ScrollingFrame',explorer,{Size=UDim2.new(1,-10,1,-80),Position=UDim2.fromOffset(5,42),CanvasSize=UDim2.new(),ScrollBarThickness=4,BackgroundTransparency=1,BorderSizePixel=0})
     local pager=label(explorer,'1/1',UDim2.new(.42,0,0,30),UDim2.new(.32,0,1,-33));pager.TextXAlignment=Enum.TextXAlignment.Center
@@ -274,7 +413,7 @@ function UI.start()
     button(tabs,'Source',UDim2.new(.24,-3,1,0),UDim2.new(),function() switch('source') end)
     button(tabs,'Rename',UDim2.new(.25,-3,1,0),UDim2.new(.25,0,0,0),function()
         if mode=='source' then current=code.Text end
-        local report;result,report=Modules.Renamer.run(current);status.Text=tostring(report.changed)..' renamed • '..report.reason;switch('result')
+        local report;result,report=Modules.Pipeline.rename(current);status.Text=tostring(report.changed)..' renamed • '..report.reason;switch('result')
     end)
     button(tabs,'Decode HEX',UDim2.new(.25,-3,1,0),UDim2.new(.5,0,0,0),function()
         if mode=='source' then current=code.Text end
@@ -282,27 +421,72 @@ function UI.start()
     end)
     button(tabs,'Result',UDim2.new(.25,-3,1,0),UDim2.new(.75,0,0,0),function() switch('result') end)
     button(view,'Use result as source',UDim2.new(1,-10,0,30),UDim2.new(0,5,1,-34),function() current=result;mode='source';code.TextEditable=true;display(current) end)
-    local files={{name='Example.luau',source='local v_u_1 = game:GetService("TextService")\nlocal v2 = script.Parent\nlocal v3 = v2:WaitForChild("Base")\nreturn v3'}}
-    -- Explicit opt-in folder only. No protected source, bytecode extraction, or executor APIs.
-    local root=RS:FindFirstChild('MiniDexSources')
-    if root then
-        for _,o in ipairs(root:GetChildren()) do
-            if #files>=250 then break end
-            local s=o:IsA('StringValue') and o.Value or o:GetAttribute('SourceText')
-            if type(s)=='string' and #s<=200000 then files[#files+1]={name=o.Name,source=s} end
-        end
+    local files={}
+    local page=1
+    local busy,scanning=false,false
+    local function openRecord(f)
+        if busy then status.Text='Viewer busy';return end
+        busy=true;status.Text='Opening '..f.name
+        task.spawn(function()
+            local ok,source,reason=pcall(Modules.Pipeline.open,f,player)
+            busy=false
+            if not gui.Parent then return end
+            if not ok then reason=tostring(source);source=nil end
+            current=source or ('-- '..tostring(reason))
+            result='';mode='source';code.TextEditable=true
+            display(current);status.Text=source and f.path or tostring(reason)
+        end)
     end
-    local page=1;local function render()
+    local function render()
         for _,o in ipairs(list:GetChildren()) do o:Destroy() end
-        local selected={};local q=search.Text:lower();for _,f in ipairs(files) do if f.name:lower():find(q,1,true) then selected[#selected+1]=f end end
-        local pages=math.max(1,math.ceil(#selected/15));page=math.clamp(page,1,pages);pager.Text=page..' / '..pages
-        local n=0;for i=(page-1)*15+1,math.min(page*15,#selected) do local f=selected[i];local b=button(list,f.name,UDim2.new(1,-5,0,32),UDim2.fromOffset(0,n*35),function() current=f.source;result='';mode='source';code.TextEditable=true;display(current);status.Text=f.name end);b.TextTruncate=Enum.TextTruncate.AtEnd;n+=1 end
+        local selected={};local q=search.Text:lower()
+        for _,f in ipairs(files) do
+            if f.path:lower():find(q,1,true) then selected[#selected+1]=f end
+        end
+        local pages=math.max(1,math.ceil(#selected/15))
+        page=math.clamp(page,1,pages);pager.Text=page..' / '..pages
+        local n=0
+        for i=(page-1)*15+1,math.min(page*15,#selected) do
+            local f=selected[i]
+            local prefix=f.object and (f.object:IsA('ModuleScript') and '[M] ' or '[L] ') or '[F] '
+            local b=button(list,prefix..f.name,UDim2.new(1,-5,0,32),UDim2.fromOffset(0,n*35),function() openRecord(f) end)
+            b.TextTruncate=Enum.TextTruncate.AtEnd;n+=1
+        end
         list.CanvasSize=UDim2.fromOffset(0,n*35);list.CanvasPosition=Vector2.zero
     end
+    local function scan()
+        if scanning then return end
+        scanning=true;Modules.Pipeline.clear();status.Text='Scanning...'
+        task.spawn(function()
+            local ok,found,limited=pcall(Modules.Scanner.run,gui,function(n,v)
+                if gui.Parent then status.Text=n..' scripts / '..v..' objects' end
+            end)
+            scanning=false
+            if not gui.Parent then return end
+            if not ok then status.Text=tostring(found);return end
+            files=found
+            local root=RS:FindFirstChild('MiniDexSources')
+            if root then
+                for _,o in ipairs(root:GetChildren()) do
+                    if o:IsA('StringValue') then
+                        files[#files+1]={name=o.Name,path=o:GetFullName(),source=o.Value}
+                    end
+                end
+            end
+            page=1;render()
+            status.Text=#files..' scripts'..(limited and ' (scan limit)' or '')
+        end)
+    end
+    search.Size=UDim2.new(1,-48,0,32)
+    button(explorer,'R',UDim2.fromOffset(36,32),UDim2.new(1,-41,0,5),scan)
     button(explorer,'<',UDim2.new(.28,0,0,30),UDim2.new(0,4,1,-33),function() page-=1;render() end)
     button(explorer,'>',UDim2.new(.28,0,0,30),UDim2.new(.72,-4,1,-33),function() page+=1;render() end)
-    search:GetPropertyChangedSignal('Text'):Connect(function() page=1;render() end)
-    render();current=files[1].source;display(current)
+    local searchId=0
+    search:GetPropertyChangedSignal('Text'):Connect(function()
+        searchId+=1;local id=searchId
+        task.delay(.2,function() if gui.Parent and id==searchId then page=1;render() end end)
+    end)
+    display('-- Select a script or paste source');scan()
     return gui
 end
 return UI

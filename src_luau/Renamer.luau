@@ -9,6 +9,7 @@ local function inferred(rhs)
     if rhs:match('^string%.split%s*%(') then return 'lines' end
     if rhs:match('^#%s*[%a_][%w_]*$') then return 'count' end
     if rhs:match('^%{%s*%}$') then return 'items' end
+    n=Modules.FlowHints.infer(rhs); if n then return n end
     n=rhs:match('%.([%a_][%w_]*)$'); if n then return n end
 end
 local reserved={['and']=true,['break']=true,['do']=true,['else']=true,['elseif']=true,['end']=true,['false']=true,['for']=true,['function']=true,['if']=true,['in']=true,['local']=true,['nil']=true,['not']=true,['or']=true,['repeat']=true,['return']=true,['then']=true,['true']=true,['until']=true,['while']=true,['continue']=true,['type']=true,['export']=true}
