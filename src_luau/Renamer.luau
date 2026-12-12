@@ -31,25 +31,50 @@ function Renamer.run(source)
             return source,{changed=0,reason='Unsupported type or method syntax; original retained'}
         end
     end
+    local scoped,scopeError=pcall(Modules.ScopeMap.build,sig)
+    if not scoped then return source,{changed=0,reason=tostring(scopeError)} end
     local candidates={}
+    local usage=Modules.UsageHints.collect(sig)
+    local function isGenerated(name) return name:match('^v%d+$') or name:match('^v_u_%d+$') or name:match('^var%d+$') or name:match('^r%d+$') or name:match('^l_%w+_%d+$') end
+    local function add(old,token,name,stop,scope)
+        if not isGenerated(old) or not name or not name:match('^[%a_][%w_]*$') then return end
+        if candidates[old]~=nil then candidates[old]=false;return end
+        candidates[old]={token=token,name=name,stop=stop,scope=scope}
+    end
+    local sourceLines=string.split(source,'\n')
     for line=1,(sig[#sig] and sig[#sig].line or 0) do
         local a=lines[line]
-        if a then
-            if #a<4 or a[1].text~='local' or a[2].kind~='id' or a[3].text~='=' then break end
-            local balance=0; local valid=true
-            for k=4,#a do
-                local v=a[k].text
-                if v=='(' or v=='{' or v=='[' then balance+=1 elseif v==')' or v=='}' or v==']' then balance-=1 end
-                if balance<0 or v==';' or v=='function' or v=='if' or v=='then' or v=='do' or v=='end' or v=='local' then valid=false end
+        if a and a[1].text=='local' and a[3] and a[3].text=='=' then
+            local joined=table.clone(a);local depth=0
+            for j=4,#joined do local v=joined[j].text;if v=='(' or v=='{' or v=='[' then depth+=1 elseif v==')' or v=='}' or v==']' then depth-=1 end end
+            local nextLine=line+1
+            while depth>0 and nextLine<=line+40 and nextLine<=(sig[#sig] and sig[#sig].line or 0) do
+                for _,tok in ipairs(lines[nextLine] or {}) do
+                    joined[#joined+1]=tok;local v=tok.text;if v=='(' or v=='{' or v=='[' then depth+=1 elseif v==')' or v=='}' or v==']' then depth-=1 end
+                end
+                nextLine+=1
             end
-            if not valid or balance~=0 or a[#a].kind=='symbol' and not ({[')']=true,['}']=true,[']']=true})[a[#a].text] then break end
-            local follow=at(a[#a].index+1)
-            if follow=='(' or follow=='{' or follow=='.' or follow==':' or follow=='[' or follow=='+' or follow=='-' or follow=='*' or follow=='/' or follow=='..' or follow=='and' or follow=='or' or (sig[a[#a].index+1] and sig[a[#a].index+1].kind=='string') then break end
-            local old=a[2].text
-            local rhs=source:sub(a[4].a,a[#a].b)
-            local name=inferred(rhs)
-            if name and (old:match('^v%d+$') or old:match('^v_u_%d+$')) and not candidates[old] then
-                candidates[old]={token=a[2],name=name,stop=a[#a].index}
+            if depth==0 then a=joined end
+        end
+        if a and a[1].text=='local' then
+            if #a>=4 and a[2].text=='function' and a[3].kind=='id' and a[4].text=='(' then
+                local hint=sourceLines[line]:match('%-%-%s*name:%s*([%a_][%w_]*)')
+                add(a[3].text,a[3],hint,a[3].index,a[1].scope)
+            elseif #a>=4 and a[2].kind=='id' and a[3].text=='=' then
+                local balance,valid=0,true
+                for k=4,#a do
+                    local v=a[k].text
+                    if v=='(' or v=='{' or v=='[' then balance+=1 elseif v==')' or v=='}' or v==']' then balance-=1 end
+                    if balance<0 or v==';' or v=='function' or v=='if' or v=='then' or v=='do' or v=='end' or v=='local' or (v==',' and balance==0) then valid=false end
+                end
+                local last=a[#a]
+                if last.kind=='symbol' and not ({[')']=true,['}']=true,[']']=true})[last.text] and not last.text:match('^%d$') then valid=false end
+                local follow=at(last.index+1)
+                if ({['(']=true,['{']=true,['.']=true,[':']=true,['[']=true,['+']=true,['-']=true,['*']=true,['/']=true,['%']=true,['^']=true,['..']=true,['and']=true,['or']=true,['==']=true,['~=']=true,['<']=true,['>']=true,['<=']=true,['>=']=true})[follow] or (sig[last.index+1] and sig[last.index+1].kind=='string') then valid=false end
+                if valid and balance==0 then
+                    local rhs=source:sub(a[4].a,last.b):gsub("%s+"," ")
+                    add(a[2].text,a[2],inferred(rhs) or usage[a[2].text],last.index,a[1].scope)
+                end
             end
         end
     end
@@ -78,7 +103,7 @@ function Renamer.run(source)
         end
     end
     local replacements,report={},{}
-    local names={}; for old in pairs(candidates) do names[#names+1]=old end; table.sort(names)
+    local names={}; for old,c in pairs(candidates) do if c then names[#names+1]=old end end; table.sort(names)
     for _,old in ipairs(names) do
         local c=candidates[old]; local refs={}; local safe=true; local curly=0
         for i,x in ipairs(sig) do
@@ -86,7 +111,7 @@ function Renamer.run(source)
             if x.kind=='id' and x.text==old then
                 if x==c.token then refs[#refs+1]=x
                 elseif at(i-1)=='.' or at(i-1)==':' then -- Member name, not a binding.
-                elseif i<=c.stop or headers[i] or (curly>0 and at(i+1)=='=') then safe=false; break
+                elseif i<=c.stop or headers[i] or not Modules.ScopeMap.contains(c.scope,x.scope) or (curly>0 and at(i+1)=='=') then safe=false; break
                 else refs[#refs+1]=x end
             end
         end
@@ -99,6 +124,6 @@ function Renamer.run(source)
         end
     end
     local out={}; for _,x in ipairs(t) do out[#out+1]=replacements[x.a] or x.text end
-    return table.concat(out),{changed=#report,renames=report,reason='Conservative source pass; compiler validation is external'}
+    return table.concat(out),{changed=#report,renames=report,reason='Scope-aware conservative pass; names are inferred'}
 end
 return Renamer

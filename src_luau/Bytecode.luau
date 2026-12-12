@@ -1,7 +1,7 @@
 -- Standalone reader for explicitly provided, unencrypted official Luau bytecode.
 -- Supported subset: one prototype, straight-line register operations, primitive constants.
 local Bytecode={}
-function Bytecode.decode(data)
+function Bytecode.decode(data,mode)
     assert(type(data)=='string' and #data<=262144,'Bytecode size limit')
     local p=1
     local function take(n) assert(n>=0 and p+n-1<=#data,'Truncated bytecode'); local x=data:sub(p,p+n-1);p+=n;return x end
@@ -33,6 +33,7 @@ function Bytecode.decode(data)
     if u8()~=0 then local n=var(); assert(n<=10000,'Debug limit'); for _=1,n do var();var();var();u8() end; n=var();assert(n<=10000,'Debug limit');for _=1,n do var() end end
     if protoEnd then assert(p<=protoEnd,'Prototype overflow');take(protoEnd-p) end
     assert(var()==0 and p==#data+1,'Invalid main/trailing bytes')
+    if mode=='inspect' then return Modules.ControlFlow.analyze(ins) end
     local out,regs={},{}
     local function read(r) assert(r<stack and regs[r],'Unknown register '..r); return 'r'..r end
     local function write(r,v) assert(r<stack,'Register outside stack'); out[#out+1]=(regs[r] and '' or 'local ')..'r'..r..' = '..v; regs[r]=true end
@@ -50,6 +51,20 @@ function Bytecode.decode(data)
         elseif op==6 then write(a,read(b))
         elseif ops[op] then write(a,read(b)..' '..ops[op]..' '..read(c))
         elseif kop[op] then write(a,read(b)..' '..kop[op]..' ('..k(c)..')')
+        elseif op==13 then write(a,read(b)..'['..read(c)..']')
+        elseif op==14 then out[#out+1]=read(b)..'['..read(c)..'] = '..read(a)
+        elseif op==15 or op==16 then
+            pc+=1;local key=k(assert(ins[pc],'Missing AUX'));assert(key:sub(1,1)=='"','Expected string key')
+            if op==15 then write(a,read(b)..'['..key..']') else out[#out+1]=read(b)..'['..key..'] = '..read(a) end
+        elseif op==17 then write(a,read(b)..'['..(c+1)..']')
+        elseif op==18 then out[#out+1]=read(b)..'['..(c+1)..'] = '..read(a)
+        elseif op==53 then pc+=1;assert(ins[pc],'Missing AUX');write(a,'{}')
+        elseif op==55 then
+            pc+=1;local start=assert(ins[pc],'Missing AUX');assert(c>0,'Variable SETLIST unsupported')
+            for j=0,c-2 do out[#out+1]=read(a)..'['..(start+j)..'] = '..read(b+j) end
+        elseif op==45 or op==46 then write(a,read(b)..(op==45 and ' and ' or ' or ')..read(c))
+        elseif op==47 or op==48 then write(a,read(b)..(op==47 and ' and ' or ' or ')..'('..k(c)..')')
+        elseif op==49 then local vals={};assert(c>=b,'Invalid concat');for j=b,c do vals[#vals+1]=read(j) end;write(a,table.concat(vals,' .. '))
         elseif op==50 or op==51 or op==52 then write(a,({[50]='not ',[51]='-',[52]='#'})[op]..read(b))
         elseif op==66 then pc+=1; write(a,k(assert(ins[pc],'Missing AUX')))
         elseif op==22 then
@@ -60,9 +75,9 @@ function Bytecode.decode(data)
     end
     assert(ended,'Missing return');return table.concat(out,'\n'),{version=version,instructions=count,constants=nk}
 end
-function Bytecode.hex(text)
+function Bytecode.hex(text,mode)
     local h=text:gsub('%s','');assert(#h<=524288 and #h%2==0 and not h:find('[^%da-fA-F]'),'Invalid hex')
     local data=h:gsub('..',function(s) return string.char(tonumber(s,16)) end)
-    return Bytecode.decode(data)
+    return Bytecode.decode(data,mode)
 end
 return Bytecode
