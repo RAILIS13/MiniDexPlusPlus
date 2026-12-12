@@ -1,0 +1,6 @@
+build/
+vendor/luau-master/
+vendor/luau-decompiler-master/
+__pycache__/
+*.pyc
+*.renamed.luau
